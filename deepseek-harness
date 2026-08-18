@@ -1,0 +1,241 @@
+#!/bin/sh
+# deepseek-harness — 一键启动/管理 DeepSeek Harness (DSH) Web 服务
+#
+# 定位: Termux(手机) / Linux 本地服务器, 零依赖进程管理
+# 特性: 自动处理 --expose-internals、健康检查等待、干净停止、浏览器唤起
+# License: MIT — 非官方工具, 与 DeepSeek 官方无关
+set -u
+
+# ---- 可配置项(环境变量可覆盖) ----
+DSH_LAUNCHER_HOST="${DSH_LAUNCHER_HOST:-127.0.0.1}"
+DSH_LAUNCHER_PORT="${DSH_LAUNCHER_PORT:-3080}"
+DSH_WEB_LOG="${DSH_WEB_LOG:-$HOME/.dsh/web.log}"
+DSH_PIDFILE="${DSH_PIDFILE:-$HOME/.dsh/web.pid}"
+DSH_WAIT_MAX="${DSH_WAIT_MAX:-60}"
+DSH_CLI="${DSH_CLI:-}"
+
+URL="http://${DSH_LAUNCHER_HOST}:${DSH_LAUNCHER_PORT}"
+VERSION="1.0.0"
+
+mkdir -p "$(dirname "$DSH_WEB_LOG")"
+
+# ---------------- 基础判定 ----------------
+
+is_up() {
+    curl -s -o /dev/null --max-time 3 "$URL"
+}
+
+find_dsh() {
+    if [ -n "$DSH_CLI" ]; then
+        [ -x "$DSH_CLI" ] || { echo "错误: DSH_CLI 指向的文件不可执行: $DSH_CLI"; exit 1; }
+        echo "$DSH_CLI"
+        return 0
+    fi
+    if command -v dsh >/dev/null 2>&1; then
+        echo "$(command -v dsh)"
+        return 0
+    fi
+    if [ -d "/usr/local/lib/node_modules/@deepseek-ai/dsh" ]; then
+        echo "/usr/local/lib/node_modules/@deepseek-ai/dsh/lib/bin.js"
+        return 0
+    fi
+    echo ""
+    return 1
+}
+
+is_self_pid() {
+    # 仅在 /proc 可用时校验 PID 身份, 避免误杀
+    [ -r "/proc/$1/cmdline" ] || return 1
+    grep -qE "dsh|bin\.js" "/proc/$1/cmdline" 2>/dev/null && grep -q "web" "/proc/$1/cmdline" 2>/dev/null
+}
+
+# ---------------- 生命周期 ----------------
+
+start_service() {
+    if is_up; then
+        echo "服务已在运行: $URL"
+        return 0
+    fi
+
+    DSH="$(find_dsh)"
+    if [ -z "$DSH" ]; then
+        echo "错误: 未找到 dsh CLI。请先安装 @deepseek-ai/dsh, 或用 DSH_CLI 环境变量指定。"
+        exit 1
+    fi
+
+    echo "启动 DeepSeek Harness (dsh web)..."
+    setsid nohup node --expose-internals "$DSH" web > "$DSH_WEB_LOG" 2>&1 < /dev/null &
+    echo $! > "$DSH_PIDFILE"
+
+    i=0
+    printf "等待就绪"
+    while [ "$i" -lt "$DSH_WAIT_MAX" ]; do
+        if is_up; then
+            echo ""
+            echo "服务已启动: $URL"
+            return 0
+        fi
+        i=$((i + 1))
+        printf "."
+        sleep 1
+    done
+    echo ""
+    echo "启动较慢(已等 ${DSH_WAIT_MAX} 秒仍未就绪), 请查看日志:"
+    log_tail
+    return 1
+}
+
+stop_service() {
+    force="${1:-0}"
+    pid=""
+    if [ -f "$DSH_PIDFILE" ]; then
+        pid="$(cat "$DSH_PIDFILE" 2>/dev/null || true)"
+        if [ -n "$pid" ] && ! is_self_pid "$pid"; then
+            echo "警告: PIDFILE($pid) 不是 dsh web 进程, 忽略保护性退出"
+            pid=""
+        fi
+    fi
+
+    # /proc 不可用时(个别容器/平台)走精确进程名兜底
+    if [ -z "$pid" ] && [ "$force" = "1" ]; then
+        pids="$(pgrep -f "node.*dsh.*web|node.*bin\.js.*web" 2>/dev/null | grep -v "^$$\$" || true)"
+        for p in $pids; do
+            pid="$pid ${p}"
+        done
+        [ -n "$pid" ] && echo "提示: 已用 --force 按进程名匹配: $(echo $pid | tr ' ' ',')"
+    fi
+
+    if [ -z "$pid" ]; then
+        echo "服务未在运行"
+        rm -f "$DSH_PIDFILE"
+        return 0
+    fi
+
+    for p in $pid; do
+        # shellcheck disable=SC2086
+        kill "$p" 2>/dev/null || true
+    done
+
+    # 等待真正退出
+    i=0
+    while [ "$i" -lt 15 ]; do
+        alive=0
+        for p in $pid; do
+            if kill -0 "$p" 2>/dev/null; then alive=1; fi
+        done
+        [ "$alive" = "0" ] && break
+        i=$((i + 1))
+        sleep 1
+    done
+
+    rm -f "$DSH_PIDFILE"
+    echo "已停止: $pid"
+}
+
+log_tail() {
+    echo "── 日志尾部 ($DSH_WEB_LOG) ──"
+    tail -n 15 "$DSH_WEB_LOG" 2>/dev/null || echo "(暂无日志)"
+}
+
+# ---------------- 浏览器唤起 ----------------
+
+open_browser() {
+    if command -v termux-open-url >/dev/null 2>&1; then
+        termux-open-url "$URL" && echo "已唤起浏览器: $URL"
+    elif command -v xdg-open >/dev/null 2>&1; then
+        (xdg-open "$URL" >/dev/null 2>&1 &) && echo "已唤起浏览器: $URL" || echo "请手动打开: $URL"
+    elif command -v am >/dev/null 2>&1; then
+        am start -a android.intent.action.VIEW -d "$URL" >/dev/null 2>&1 \
+            && echo "已唤起浏览器: $URL" || echo "请手动打开: $URL"
+    else
+        echo "请手动打开浏览器: $URL"
+    fi
+}
+
+usage() {
+    cat <<EOF
+deepseek-harness v${VERSION} — DeepSeek Harness (DSH) Web 一键启动器
+
+用法:
+  deepseek-harness [start]   启动服务(若未运行)并打开浏览器
+  deepseek-harness start     仅启动服务
+  deepseek-harness stop      停止服务 (--force 允许按进程名兜底匹配)
+  deepseek-harness restart   重启服务
+  deepseek-harness status    查看服务状态
+  deepseek-harness logs [N]  跟踪日志 (N 为行数时仅打印尾部)
+  deepseek-harness open      仅打开浏览器
+  deepseek-harness help      显示本帮助
+
+环境变量:
+  DSH_LAUNCHER_HOST  监听地址 (默认 127.0.0.1)
+  DSH_LAUNCHER_PORT  端口     (默认 3080)
+  DSH_WEB_LOG        日志文件 (默认 ~/.dsh/web.log)
+  DSH_PIDFILE        进程文件 (默认 ~/.dsh/web.pid)
+  DSH_WAIT_MAX       就绪等待秒数 (默认 60)
+  DSH_CLI            dsh CLI 路径 (默认自动检测)
+EOF
+}
+
+# ---------------- 入口 ----------------
+
+cmd="${1:-}"
+
+# 解析 --force (任意位置)
+force=0
+for a in "$@"; do
+    if [ "$a" = "--force" ]; then force=1; fi
+done
+
+case "$cmd" in
+    start)
+        start_service
+        ;;
+    stop)
+        stop_service "$force"
+        ;;
+    restart)
+        stop_service "$force"
+        sleep 1
+        start_service
+        ;;
+    status)
+        if is_up; then
+            echo "运行中: $URL"
+        else
+            echo "未运行"
+        fi
+        ;;
+    logs)
+        lines="${2:-}"
+        if [ -n "$lines" ]; then
+            tail -n "$lines" "$DSH_WEB_LOG" 2>/dev/null || echo "(暂无日志)"
+        else
+            echo "跟踪日志 (Ctrl-C 退出; 完整日志: $DSH_WEB_LOG)"
+            tail -f "$DSH_WEB_LOG" 2>/dev/null || exit 1
+        fi
+        ;;
+    open)
+        open_browser
+        ;;
+    web|browser)
+        start_service
+        ;;
+    help|--help|-h)
+        usage
+        ;;
+    version|--version|-V)
+        echo "deepseek-harness v${VERSION}"
+        ;;
+    "")
+        if is_up; then
+            echo "服务已在运行: $URL"
+        else
+            start_service || exit 1
+        fi
+        open_browser
+        ;;
+    *)
+        echo "未知参数: $cmd (可用: start / stop / restart / status / logs / open / help)"
+        exit 1
+        ;;
+esac
