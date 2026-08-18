@@ -1,4 +1,4 @@
-# dsh-termux
+# termux-open-dsh
 
 > 非官方工具, 与 DeepSeek 官方无关。仅为个人在 Termux / Linux 本地快速启动 [DeepSeek Harness](https://www.deepseek.com/harness) (DSH) 而写。
 
@@ -27,11 +27,11 @@ DSH 的 `dsh web` 直接跑会踩到两个坑, 手动处理很烦:
 
 ```sh
 # 方式一: 克隆仓库
-git clone https://github.com/199084/dsh-termux
-cd dsh-termux && ./install.sh
+git clone https://github.com/199084/termux-open-dsh
+cd termux-open-dsh && ./install.sh
 
 # 方式二: 单文件 (无 git 环境)
-curl -fsSL -o deepseek-harness https://raw.githubusercontent.com/199084/dsh-termux/main/deepseek-harness
+curl -fsSL -o deepseek-harness https://raw.githubusercontent.com/199084/termux-open-dsh/main/deepseek-harness
 chmod +x deepseek-harness && ./deepseek-harness
 ```
 
