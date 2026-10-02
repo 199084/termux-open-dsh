@@ -1,259 +1,523 @@
 #!/bin/sh
-# deepseek-harness — 一键启动/管理 DeepSeek Harness (DSH) Web 服务
+# deepseek-harness — 一键启动 / 管理 DeepSeek Harness (DSH) Web 服务
 #
-# 定位: Termux(手机) / Linux 本地服务器, 零依赖进程管理
-# 特性: 自动处理 --expose-internals、健康检查等待、干净停止、浏览器唤起
-# License: MIT — 非官方工具, 与 DeepSeek 官方无关
+# 定位: Termux(手机) / Linux / macOS 本地使用, 零依赖。
+# 特性: --expose-internals、按端口精确的健康检查、可靠的 PID 记录、
+#       干净停止(超时升级 SIGKILL)、浏览器唤起、重复插件 id 自动修复。
+# License: MIT — 非官方工具, 与 DeepSeek 官方无关。
 set -u
+set -f
 
-# ---- 可配置项(环境变量可覆盖) ----
-DSH_LAUNCHER_HOST="${DSH_LAUNCHER_HOST:-127.0.0.1}"
-DSH_LAUNCHER_PORT="${DSH_LAUNCHER_PORT:-3080}"
-DSH_WEB_LOG="${DSH_WEB_LOG:-$HOME/.dsh/web.log}"
-DSH_PIDFILE="${DSH_PIDFILE:-$HOME/.dsh/web.pid}"
-DSH_WAIT_MAX="${DSH_WAIT_MAX:-60}"
-DSH_CLI="${DSH_CLI:-}"
+VERSION="2.0.0"
+PROG="deepseek-harness"
 
-URL="http://${DSH_LAUNCHER_HOST}:${DSH_LAUNCHER_PORT}"
-VERSION="1.1.0"
+# ---- 配置(均可用环境变量覆盖) ----
+HOST="${DSH_LAUNCHER_HOST:-127.0.0.1}"
+PORT="${DSH_LAUNCHER_PORT:-3080}"
+LOG="${DSH_WEB_LOG:-$HOME/.dsh/web.log}"
+PIDFILE="${DSH_PIDFILE:-$HOME/.dsh/web.pid}"
+WAIT_MAX="${DSH_WAIT_MAX:-60}"
+POLL="${DSH_POLL:-0.1}"
+STOP_WAIT="${DSH_STOP_WAIT:-10}"
+CLI="${DSH_CLI:-}"
+CHECK_JS="${DSH_CHECK:-}"
+PROFILE_DIR="${DSH_PROFILE_DIR:-$HOME/.dsh/profiles/web}"
+TRUSTED="${DSH_LAUNCHER_TRUSTED_HOSTS:-}"
+LAUNCHER_DIR="${DSH_LAUNCHER_DIR:-}"
+COMPFILE="${DSH_COMPAT_FIX:-}"
+RESOLVED_CLI=""
+PROXY="${DSH_LAUNCHER_PROXY-zenproxy}"
 
-mkdir -p "$(dirname "$DSH_WEB_LOG")"
+# 日志可能含带 token 的访问地址, 一律私有
+umask 077
+mkdir -p "$(dirname "$LOG")" "$(dirname "$PIDFILE")" 2>/dev/null || true
 
-# ---------------- 基础判定 ----------------
+# ---- 输出 ----
+info() { printf '%s: %s\n' "$PROG" "$1"; }
+warn() { printf '%s: 警告: %s\n' "$PROG" "$1" >&2; }
+die()  { printf '%s: 错误: %s\n' "$PROG" "$1" >&2; exit 1; }
+is_uint() { case "$1" in ''|*[!0-9]*) return 1;; *) return 0;; esac; }
 
-is_up() {
-    curl -s -o /dev/null --max-time 3 "$URL"
+# ---- 配置校验(尽早失败) ----
+is_uint "$PORT" || die "DSH_LAUNCHER_PORT 必须是数字: $PORT"
+[ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ] || die "DSH_LAUNCHER_PORT 超出 1-65535: $PORT"
+is_uint "$WAIT_MAX" || die "DSH_WAIT_MAX 必须是整数秒: $WAIT_MAX"
+is_uint "$STOP_WAIT" || die "DSH_STOP_WAIT 必须是整数秒: $STOP_WAIT"
+[ -n "$HOST" ] || die "DSH_LAUNCHER_HOST 不能为空"
+case "$HOST" in *[!A-Za-z0-9.:_-]*) die "DSH_LAUNCHER_HOST 含非法字符: $HOST";; esac
+[ "$HOST" = "0.0.0.0" ] && die "dsh 出于安全拒绝绑定 0.0.0.0; 请用 127.0.0.1 或具体网卡地址"
+case "$HOST" in
+    \[*\]) URL_HOST="$HOST" ;;
+    *:*)   URL_HOST="[$HOST]" ;;
+    *)     URL_HOST="$HOST" ;;
+esac
+URL="http://$URL_HOST:$PORT"
+
+# date +%s 的能力探测: 缺失时退化按秒计数
+TIME_OK=0
+[ "$(date +%s 2>/dev/null || echo x)" != "x" ] && TIME_OK=1
+
+# ---- 基础工具 ----
+SLEEP_FRAC=""
+nap() {
+    # 首次调用顺便探测能否睡小数秒, 不额外多睡一次
+    if [ -z "$SLEEP_FRAC" ]; then
+        if sleep "$1" 2>/dev/null; then SLEEP_FRAC=1; else SLEEP_FRAC=0; sleep 1; fi
+        return 0
+    fi
+    if [ "$SLEEP_FRAC" = "1" ]; then sleep "$1" 2>/dev/null || true; else sleep 1; fi
 }
 
-find_dsh() {
-    if [ -n "$DSH_CLI" ]; then
-        [ -x "$DSH_CLI" ] || { echo "错误: DSH_CLI 指向的文件不可执行: $DSH_CLI"; exit 1; }
-        echo "$DSH_CLI"
-        return 0
+HTTP_CMD=""
+is_up() {
+    if [ -z "$HTTP_CMD" ]; then
+        if command -v curl >/dev/null 2>&1; then HTTP_CMD=curl
+        elif command -v wget >/dev/null 2>&1; then HTTP_CMD=wget
+        elif command -v node >/dev/null 2>&1; then HTTP_CMD=node
+        else HTTP_CMD=none; fi
     fi
-    if command -v dsh >/dev/null 2>&1; then
-        echo "$(command -v dsh)"
-        return 0
+    case "$HTTP_CMD" in
+        curl) curl -s -o /dev/null --connect-timeout 1 --max-time 2 "$URL" 2>/dev/null ;;
+        wget) wget -q -T 2 -O /dev/null "$URL" 2>/dev/null ;;
+        node) node -e 'var h=require("http");var t=setTimeout(function(){process.exit(1)},2000);h.get(process.argv[1],function(r){clearTimeout(t);r.resume();process.exit(0)}).on("error",function(){clearTimeout(t);process.exit(1)})' "$URL" 2>/dev/null ;;
+        *) return 1 ;;
+    esac
+}
+
+proc_cmdline() {
+    if [ -r "/proc/$1/cmdline" ]; then
+        tr '\000' ' ' < "/proc/$1/cmdline" 2>/dev/null || true
+    elif command -v ps >/dev/null 2>&1; then
+        ps -p "$1" -o command= 2>/dev/null || ps -p "$1" -o args= 2>/dev/null || true
     fi
-    if [ -d "/usr/local/lib/node_modules/@deepseek-ai/dsh" ]; then
-        echo "/usr/local/lib/node_modules/@deepseek-ai/dsh/lib/bin.js"
-        return 0
-    fi
-    echo ""
-    return 1
 }
 
 is_self_pid() {
-    # 仅在 /proc 可用时校验 PID 身份, 避免误杀
-    [ -r "/proc/$1/cmdline" ] || return 1
-    grep -qE "dsh|bin\.js" "/proc/$1/cmdline" 2>/dev/null && grep -q "web" "/proc/$1/cmdline" 2>/dev/null
+    case "$1" in ''|*[!0-9]*) return 1;; esac
+    _cmd="$(proc_cmdline "$1")"
+    [ -n "$_cmd" ] || return 1
+    case "$_cmd" in *web*) ;; *) return 1;; esac
+    if [ -f "$PIDFILE.cmd" ]; then
+        _hint="$(cat "$PIDFILE.cmd" 2>/dev/null || true)"
+        if [ -n "$_hint" ]; then
+            case "$_cmd" in *"$_hint"*) return 0;; esac
+        fi
+    fi
+    case "$_cmd" in *dsh*|*bin.js*) return 0;; *) return 1;; esac
 }
 
-# ---------------- 生命周期 ----------------
+collect_pids() {
+    _acc=""
+    if [ -f "$PIDFILE" ]; then
+        _p="$(cat "$PIDFILE" 2>/dev/null || true)"
+        case "$_p" in
+            ''|*[!0-9]*) ;;
+            *)
+                if is_self_pid "$_p"; then
+                    _acc="$_p"
+                else
+                    warn "PIDFILE($_p) 不是 dsh web 进程, 已忽略"
+                fi
+                ;;
+        esac
+    fi
+    if [ -z "$_acc" ] && [ "$FORCE" = "1" ] && command -v pgrep >/dev/null 2>&1; then
+        for _p in $(pgrep -f 'node.*(bin\.js|dsh).*web' 2>/dev/null || true); do
+            [ "$_p" = "$$" ] && continue
+            if is_self_pid "$_p"; then _acc="$_acc $_p"; fi
+        done
+        _acc="${_acc# }"
+    fi
+    printf '%s' "$_acc"
+}
 
-check_duplicates() {
-    PROFILE_DIR="${DSH_PROFILE_DIR:-$HOME/.dsh/profiles/web}"
-    if [ ! -f "$PROFILE_DIR/package.json" ]; then
+is_node_script() {
+    case "$1" in *.js|*.mjs|*.cjs) return 0;; esac
+    command -v head >/dev/null 2>&1 || return 1
+    head -n 1 "$1" 2>/dev/null | grep -q node 2>/dev/null
+}
+
+find_dsh() {
+    if [ -n "$CLI" ]; then
+        [ -f "$CLI" ] || [ -x "$CLI" ] || die "DSH_CLI 指向的文件不存在: $CLI"
+        printf '%s\n' "$CLI"
         return 0
     fi
-    if [ -x "/usr/local/bin/dsh-check-duplicates.js" ] && command -v node >/dev/null 2>&1; then
-        node /usr/local/bin/dsh-check-duplicates.js "$PROFILE_DIR" --fix || true
-    else
-        echo "提示: 未找到检查脚本或 node, 跳过重复id自动修复(手动运行 dsh-check-duplicates.js)"
+    if command -v dsh >/dev/null 2>&1; then
+        command -v dsh
+        return 0
     fi
+    for _p in \
+        /usr/local/lib/node_modules/@deepseek-ai/dsh/lib/bin.js \
+        "$HOME/.npm-global/lib/node_modules/@deepseek-ai/dsh/lib/bin.js" \
+        /usr/lib/node_modules/@deepseek-ai/dsh/lib/bin.js; do
+        if [ -f "$_p" ]; then printf '%s\n' "$_p"; return 0; fi
+    done
+    return 1
+}
+
+# 本启动器可能经 /usr/local/bin 的硬链调用, $0 的目录不一定是脚本真身所在,
+# 候选目录依次: DSH_LAUNCHER_DIR > $0 所在目录 > ~/dsh-termux-launcher
+launcher_dirs() {
+    if [ -n "$LAUNCHER_DIR" ] && [ -d "$LAUNCHER_DIR" ]; then
+        printf '%s\n' "$LAUNCHER_DIR"
+    fi
+    printf '%s\n' "$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd || true)"
+    printf '%s\n' "$HOME/dsh-termux-launcher"
+}
+
+find_check() {
+    if [ -n "$CHECK_JS" ]; then
+        [ -f "$CHECK_JS" ] || { warn "DSH_CHECK 指向的文件不存在: $CHECK_JS"; return 1; }
+        printf '%s\n' "$CHECK_JS"
+        return 0
+    fi
+    if command -v dsh-check-duplicates.js >/dev/null 2>&1; then
+        command -v dsh-check-duplicates.js
+        return 0
+    fi
+    while IFS= read -r _d; do
+        [ -f "$_d/dsh-check-duplicates.js" ] && { printf '%s\n' "$_d/dsh-check-duplicates.js"; return 0; }
+    done <<EOF
+$(launcher_dirs)
+EOF
+    return 1
+}
+
+# mode: fix = 启动前自动修复 / check = 仅检查
+run_check() {
+    _mode="$1"
+    if [ ! -f "$PROFILE_DIR/package.json" ]; then
+        [ "$_mode" = "check" ] && info "未找到 profile: $PROFILE_DIR"
+        return 0
+    fi
+    _js="$(find_check)" || {
+        [ "$_mode" = "check" ] && info "未找到 dsh-check-duplicates.js, 跳过重复 id 检查"
+        return 0
+    }
+    _node="$(command -v node 2>/dev/null || true)"
+    [ -n "$_node" ] || { info "未找到 node, 跳过重复 id 检查"; return 0; }
+    if [ "$_mode" = "check" ]; then
+        if [ "$FIX" = "1" ]; then
+            DSH_RESOLVED_CLI="${RESOLVED_CLI:-}" "$_node" "$_js" "$PROFILE_DIR" --fix
+        else
+            DSH_RESOLVED_CLI="${RESOLVED_CLI:-}" "$_node" "$_js" "$PROFILE_DIR"
+        fi
+    else
+        DSH_RESOLVED_CLI="${RESOLVED_CLI:-}" "$_node" "$_js" "$PROFILE_DIR" --fix --quiet || true
+    fi
+}
+
+find_compat_fix() {
+    if [ -n "$COMPFILE" ]; then
+        [ -f "$COMPFILE" ] || { warn "DSH_COMPAT_FIX 指向的文件不存在: $COMPFILE"; return 1; }
+        printf '%s\n' "$COMPFILE"
+        return 0
+    fi
+    while IFS= read -r _d; do
+        [ -f "$_d/dsh-compat-fix.js" ] && { printf '%s\n' "$_d/dsh-compat-fix.js"; return 0; }
+    done <<EOF
+$(launcher_dirs)
+EOF
+    return 1
+}
+
+# 启动前把每个 provider 的 compat.supportsDeveloperRole 钉成 false:
+# pi2dsh 对不在已知名单的中转域名会把 system 提示词发成 developer 角色,
+# DeepSeek 风格的白名单校验会拒收 (400 invalid_parameter_error)。
+# 幂等, 新加的 provider/模型下次启动自动覆盖。
+run_compat_fix() {
+    _js="$(find_compat_fix)" || { info "未找到 dsh-compat-fix.js, 跳过 developer 角色兼容修复"; return 0; }
+    _node="$(command -v node 2>/dev/null || true)"
+    [ -n "$_node" ] || { info "未找到 node, 跳过 developer 角色兼容修复"; return 0; }
+    "$_node" "$_js" || warn "dsh-compat-fix 执行失败, 继续启动"
+}
+
+log_tail() {
+    if [ -f "$LOG" ]; then
+        printf '%s\n' "—— 日志尾部 ($LOG) ——"
+        tail -n 15 "$LOG" 2>/dev/null || true
+    else
+        info "暂无日志: $LOG"
+    fi
+}
+
+# 返回 0 就绪 / 1 超时 / 2 进程已退出 / 3 检测到致命错误
+wait_ready() {
+    _t0=""; [ "$TIME_OK" = "1" ] && _t0="$(date +%s)"
+    _i=0; _last=0
+    printf '等待就绪'
+    while :; do
+        if is_up; then printf '\n'; return 0; fi
+        if [ "$TIME_OK" = "1" ]; then _el=$(( $(date +%s) - _t0 )); else _el=$_i; fi
+        [ "$_el" -ge "$WAIT_MAX" ] && { printf '\n'; return 1; }
+        [ "$_el" -gt "$_last" ] && { printf '.'; _last="$_el"; }
+        if [ "$_el" -ge 1 ]; then
+            _p="$(cat "$PIDFILE" 2>/dev/null || true)"
+            [ -n "$_p" ] && is_uint "$_p" && ! kill -0 "$_p" 2>/dev/null && { printf '\n'; return 2; }
+        fi
+        if [ "$_el" -ge 2 ] && [ -f "$LOG" ]; then
+            if tail -n 20 "$LOG" 2>/dev/null | grep -qE 'duplicate loader entry id|FATAL|Error: listen EADDRINUSE'; then
+                printf '\n'; return 3
+            fi
+        fi
+        if [ "$_el" -lt 5 ]; then nap "$POLL"; else nap "0.3"; fi
+        _i=$((_i+1))
+    done
+}
+
+wait_gone() {
+    _pids="$1"; _limit="$2"
+    _t0=""; [ "$TIME_OK" = "1" ] && _t0="$(date +%s)"
+    _i=0
+    while :; do
+        _alive=0
+        for _p in $_pids; do kill -0 "$_p" 2>/dev/null && _alive=1; done
+        [ "$_alive" = "0" ] && return 0
+        if [ "$TIME_OK" = "1" ]; then
+            [ $(( $(date +%s) - _t0 )) -ge "$_limit" ] && return 1
+        else
+            [ "$_i" -ge "$_limit" ] && return 1
+        fi
+        nap "$POLL"; _i=$((_i+1))
+    done
 }
 
 start_service() {
     if is_up; then
-        echo "服务已在运行: $URL"
+        info "服务已在运行: $URL"
         return 0
     fi
 
-    check_duplicates
-
-    DSH="$(find_dsh)"
-    if [ -z "$DSH" ]; then
-        echo "错误: 未找到 dsh CLI。请先安装 @deepseek-ai/dsh, 或用 DSH_CLI 环境变量指定。"
-        exit 1
+    _alive="$(collect_pids)"
+    if [ -n "$_alive" ]; then
+        info "已有 dsh 进程存活(pid:$(printf '%s' "$_alive" | tr ' ' ',')), 等待其就绪"
+        wait_ready
+        if [ "$?" = "0" ]; then info "服务已就绪: $URL"; return 0; fi
+        warn "已有进程未就绪"
+        log_tail
+        return 1
     fi
 
-    echo "启动 DeepSeek Harness (dsh web)..."
-    setsid nohup node --expose-internals "$DSH" web > "$DSH_WEB_LOG" 2>&1 < /dev/null &
-    echo $! > "$DSH_PIDFILE"
+    DSH="$(find_dsh)" || die "未找到 dsh CLI; 请安装 @deepseek-ai/dsh 或用 DSH_CLI 指定"
+    RESOLVED_CLI="$DSH"
 
-    i=0
-    printf "等待就绪"
-    while [ "$i" -lt "$DSH_WAIT_MAX" ]; do
-        if is_up; then
-            echo ""
-            echo "服务已启动: $URL"
-            return 0
+    if [ -n "$PROXY" ] && command -v "$PROXY" >/dev/null 2>&1; then
+        if ! "$PROXY" status 2>/dev/null | grep -q "运行中"; then
+            info "代理未运行, 尝试启动: $PROXY"
         fi
-        i=$((i + 1))
-        printf "."
-        sleep 1
-    done
-    echo ""
-    echo "启动较慢(已等 ${DSH_WAIT_MAX} 秒仍未就绪), 请查看日志:"
-    log_tail
-    return 1
+    fi
+
+    run_check fix
+    run_compat_fix
+
+    if [ -n "$PROXY" ] && command -v "$PROXY" >/dev/null 2>&1; then
+        if ! "$PROXY" start 2>&1; then
+            warn "$PROXY start 失败, 继续启动 DSH"
+        else
+            _proxy_wait=0
+            while [ "$_proxy_wait" -lt 15 ]; do
+                if "$PROXY" status 2>/dev/null | grep -q "运行中"; then
+                    break
+                fi
+                _proxy_wait=$((_proxy_wait + 1))
+                sleep 1
+            done
+            [ "$_proxy_wait" -ge 15 ] && warn "$PROXY 启动后 15s 仍未就绪"
+        fi
+    fi
+
+    info "启动 DeepSeek Harness: $URL"
+    set -- web --host "$HOST" --port "$PORT" --no-open
+    if [ -n "$TRUSTED" ]; then
+        for _h in $(printf '%s' "$TRUSTED" | tr ',' ' '); do
+            set -- "$@" --trusted-host "$_h"
+        done
+    fi
+    if is_node_script "$DSH"; then
+        _node="$(command -v node 2>/dev/null || true)"
+        [ -n "$_node" ] || die "运行 $DSH 需要 node, 但未找到 node"
+        set -- "$_node" --expose-internals "$DSH" "$@"
+    else
+        set -- "$DSH" "$@"
+    fi
+
+    # 由子进程自己写 PID 与身份提示, 避免 setsid fork 导致 PID 记错
+    if command -v setsid >/dev/null 2>&1; then
+        setsid nohup sh -c 'echo $$ > "$1"; printf "%s\n" "$2" > "$1.cmd"; shift 2; exec "$@"' sh "$PIDFILE" "$DSH" "$@" >"$LOG" 2>&1 </dev/null &
+    else
+        nohup sh -c 'echo $$ > "$1"; printf "%s\n" "$2" > "$1.cmd"; shift 2; exec "$@"' sh "$PIDFILE" "$DSH" "$@" >"$LOG" 2>&1 </dev/null &
+    fi
+
+    wait_ready
+    _rc="$?"
+    case "$_rc" in
+        0) info "服务已启动: $URL"; return 0 ;;
+        2) warn "DSH 启动即退出, 请检查日志:"; rm -f "$PIDFILE" "$PIDFILE.cmd"; log_tail; return 1 ;;
+        3) warn "检测到致命错误, 请检查日志:"; rm -f "$PIDFILE" "$PIDFILE.cmd"; log_tail; return 1 ;;
+        *)
+            _p="$(cat "$PIDFILE" 2>/dev/null || true)"
+            if [ -n "$_p" ] && is_uint "$_p" && kill -0 "$_p" 2>/dev/null; then
+                warn "已等 ${WAIT_MAX}s 仍未就绪, 但进程(pid:$_p)仍在运行, 可能还在加载插件; 稍后用 '$PROG status' 确认"
+            else
+                warn "启动超时(已等 ${WAIT_MAX}s)且进程已不在, 请检查日志:"
+            fi
+            log_tail; return 1 ;;
+    esac
 }
 
 stop_service() {
-    force="${1:-0}"
-    pid=""
-    if [ -f "$DSH_PIDFILE" ]; then
-        pid="$(cat "$DSH_PIDFILE" 2>/dev/null || true)"
-        if [ -n "$pid" ] && ! is_self_pid "$pid"; then
-            echo "警告: PIDFILE($pid) 不是 dsh web 进程, 忽略保护性退出"
-            pid=""
-        fi
-    fi
-
-    # /proc 不可用时(个别容器/平台)走精确进程名兜底
-    if [ -z "$pid" ] && [ "$force" = "1" ]; then
-        pids="$(pgrep -f "node.*dsh.*web|node.*bin\.js.*web" 2>/dev/null | grep -v "^$$\$" || true)"
-        for p in $pids; do
-            pid="$pid ${p}"
-        done
-        [ -n "$pid" ] && echo "提示: 已用 --force 按进程名匹配: $(echo $pid | tr ' ' ',')"
-    fi
-
-    if [ -z "$pid" ]; then
-        echo "服务未在运行"
-        rm -f "$DSH_PIDFILE"
+    _pids="$(collect_pids)"
+    if [ -z "$_pids" ]; then
+        info "服务未在运行"
+        rm -f "$PIDFILE" "$PIDFILE.cmd"
         return 0
     fi
 
-    for p in $pid; do
-        # shellcheck disable=SC2086
-        kill "$p" 2>/dev/null || true
-    done
+    _list="$(printf '%s' "$_pids" | tr ' ' ',')"
+    if [ "$FORCE" = "1" ]; then info "按进程名匹配到: $_list"; fi
+    for _p in $_pids; do kill "$_p" 2>/dev/null || true; done
 
-    # 等待真正退出
-    i=0
-    while [ "$i" -lt 15 ]; do
-        alive=0
-        for p in $pid; do
-            if kill -0 "$p" 2>/dev/null; then alive=1; fi
-        done
-        [ "$alive" = "0" ] && break
-        i=$((i + 1))
-        sleep 1
-    done
+    if wait_gone "$_pids" "$STOP_WAIT"; then
+        rm -f "$PIDFILE" "$PIDFILE.cmd"
+        info "已停止: $_list"
+        return 0
+    fi
 
-    rm -f "$DSH_PIDFILE"
-    echo "已停止: $pid"
+    warn "进程未在 ${STOP_WAIT}s 内退出, 发送 SIGKILL"
+    for _p in $_pids; do kill -9 "$_p" 2>/dev/null || true; done
+    if wait_gone "$_pids" 5; then
+        rm -f "$PIDFILE" "$PIDFILE.cmd"
+        info "已强制停止: $_list"
+        return 0
+    fi
+    warn "停止失败, 仍有进程存活: $_list"
+    return 1
 }
 
-log_tail() {
-    echo "── 日志尾部 ($DSH_WEB_LOG) ──"
-    tail -n 15 "$DSH_WEB_LOG" 2>/dev/null || echo "(暂无日志)"
+restart_service() {
+    stop_service || warn "停止未完全成功, 仍尝试启动"
+    _i=0
+    while is_up && [ "$_i" -lt 20 ]; do nap "$POLL"; _i=$((_i+1)); done
+    start_service
 }
-
-# ---------------- 浏览器唤起 ----------------
 
 open_browser() {
+    if ! is_up; then warn "服务未运行, 仍尝试打开: $URL"; fi
     if command -v termux-open-url >/dev/null 2>&1; then
-        termux-open-url "$URL" && echo "已唤起浏览器: $URL"
-    elif command -v xdg-open >/dev/null 2>&1; then
-        (xdg-open "$URL" >/dev/null 2>&1 &) && echo "已唤起浏览器: $URL" || echo "请手动打开: $URL"
-    elif command -v am >/dev/null 2>&1; then
-        am start -a android.intent.action.VIEW -d "$URL" >/dev/null 2>&1 \
-            && echo "已唤起浏览器: $URL" || echo "请手动打开: $URL"
-    else
-        echo "请手动打开浏览器: $URL"
+        if termux-open-url "$URL" >/dev/null 2>&1; then info "已唤起浏览器: $URL"
+        else info "请手动打开: $URL"; fi
+        return 0
     fi
+    if command -v xdg-open >/dev/null 2>&1; then
+        (xdg-open "$URL" >/dev/null 2>&1 &)
+        info "已请求浏览器打开: $URL (若未弹出请手动打开)"
+        return 0
+    fi
+    if command -v open >/dev/null 2>&1; then
+        (open "$URL" >/dev/null 2>&1 &)
+        info "已请求浏览器打开: $URL (若未弹出请手动打开)"
+        return 0
+    fi
+    if command -v am >/dev/null 2>&1; then
+        if am start -a android.intent.action.VIEW -d "$URL" >/dev/null 2>&1; then
+            info "已唤起浏览器: $URL"
+        else
+            info "请手动打开: $URL"
+        fi
+        return 0
+    fi
+    info "未找到浏览器唤起命令, 请手动打开: $URL"
 }
 
 usage() {
     cat <<EOF
-deepseek-harness v${VERSION} — DeepSeek Harness (DSH) Web 一键启动器
+$PROG v$VERSION — DeepSeek Harness (DSH) Web 一键启动器
 
 用法:
-  deepseek-harness [start]   启动服务(若未运行)并打开浏览器
-  deepseek-harness start     仅启动服务 (启动前自动检查并修复重复插件id)
-  deepseek-harness stop      停止服务 (--force 允许按进程名兜底匹配)
-  deepseek-harness restart   重启服务
-  deepseek-harness status    查看服务状态
-  deepseek-harness logs [N]  跟踪日志 (N 为行数时仅打印尾部)
-  deepseek-harness open      仅打开浏览器
-  deepseek-harness check     手动检查/修复重复插件id ({--fix} 自动修复)
-  deepseek-harness help      显示本帮助
+  $PROG              启动服务(若未运行)并打开浏览器
+  $PROG start        仅启动服务(启动前自动检查并修复重复插件 id)
+  $PROG stop         停止服务 (--force 允许按进程名兜底匹配)
+  $PROG restart      重启服务(等待端口释放)
+  $PROG status       查看状态(运行中返回 0, 未运行返回 1)
+  $PROG logs [N]     跟踪日志; 给出 N 时只打印最近 N 行
+  $PROG open         仅打开浏览器
+  $PROG check        仅检查重复插件 id (--fix 才会修复)
+  $PROG compat       修复 provider 角色兼容 (developer -> system, 幂等)
+  $PROG help         显示本帮助
 
 环境变量:
-  DSH_LAUNCHER_HOST  监听地址 (默认 127.0.0.1)
-  DSH_LAUNCHER_PORT  端口     (默认 3080)
-  DSH_WEB_LOG        日志文件 (默认 ~/.dsh/web.log)
-  DSH_PIDFILE        进程文件 (默认 ~/.dsh/web.pid)
-  DSH_WAIT_MAX       就绪等待秒数 (默认 60)
-  DSH_CLI            dsh CLI 路径 (默认自动检测)
+  DSH_LAUNCHER_HOST           监听地址 (默认 127.0.0.1; 不支持 0.0.0.0)
+  DSH_LAUNCHER_PORT           端口     (默认 3080)
+  DSH_LAUNCHER_TRUSTED_HOSTS  额外可信主机, 空格或逗号分隔
+  DSH_LAUNCHER_PROXY          启动前要拉起的代理命令 (默认 zenproxy; 置空禁用)
+  DSH_WEB_LOG                 日志文件 (默认 ~/.dsh/web.log)
+  DSH_PIDFILE                 进程文件 (默认 ~/.dsh/web.pid)
+  DSH_WAIT_MAX                就绪等待秒数 (默认 60)
+  DSH_POLL                    轮询间隔秒 (默认 0.1, 不支持小数则退化为 1)
+  DSH_STOP_WAIT               优雅停止等待秒数 (默认 10)
+  DSH_CLI                     dsh CLI 路径 (默认自动检测)
+  DSH_CHECK                   重复 id 检查脚本路径 (默认自动检测)
+  DSH_PROFILE_DIR             profile 目录 (默认 ~/.dsh/profiles/web)
+  DSH_COMPAT_FIX              角色兼容补丁脚本 (默认自动检测 dsh-compat-fix.js)
+  DSH_LAUNCHER_DIR            启动器脚本所在目录 (默认自动探测)
 EOF
 }
 
-# ---------------- 入口 ----------------
-
-cmd="${1:-}"
-
-# 解析 --force (任意位置)
-force=0
-for a in "$@"; do
-    if [ "$a" = "--force" ]; then force=1; fi
+# ---- 入口 ----
+CMD=""
+FORCE=0
+FIX=0
+LOGS_N=""
+for _a in "$@"; do
+    case "$_a" in
+        --force|-f)   FORCE=1 ;;
+        --fix)        FIX=1 ;;
+        --help|-h)    CMD="help" ;;
+        --version|-V) CMD="version" ;;
+        --*)          warn "未知选项: $_a" ;;
+        *)
+            if [ -z "$CMD" ]; then CMD="$_a"
+            elif [ -z "$LOGS_N" ]; then LOGS_N="$_a"
+            fi
+            ;;
+    esac
 done
 
-case "$cmd" in
-    start)
-        start_service
-        ;;
-    stop)
-        stop_service "$force"
-        ;;
-    restart)
-        stop_service "$force"
-        sleep 1
-        start_service
-        ;;
-    status)
-        if is_up; then
-            echo "运行中: $URL"
-        else
-            echo "未运行"
-        fi
-        ;;
-    logs)
-        lines="${2:-}"
-        if [ -n "$lines" ]; then
-            tail -n "$lines" "$DSH_WEB_LOG" 2>/dev/null || echo "(暂无日志)"
-        else
-            echo "跟踪日志 (Ctrl-C 退出; 完整日志: $DSH_WEB_LOG)"
-            tail -f "$DSH_WEB_LOG" 2>/dev/null || exit 1
-        fi
-        ;;
-    open)
-        open_browser
-        ;;
-    check|checkdupes)
-        check_duplicates
+case "$CMD" in
+    ""|start)
+        start_service || exit 1
+        if [ -z "$CMD" ]; then open_browser; fi
         ;;
     web|browser)
-        start_service
+        start_service || exit 1
         ;;
-    help|--help|-h)
-        usage
+    stop)    stop_service ;;
+    restart) restart_service ;;
+    status)
+        if is_up; then info "运行中: $URL"; else info "未运行"; exit 1; fi
         ;;
-    version|--version|-V)
-        echo "deepseek-harness v${VERSION}"
-        ;;
-    "")
-        if is_up; then
-            echo "服务已在运行: $URL"
+    logs)
+        if [ -n "$LOGS_N" ]; then
+            is_uint "$LOGS_N" || die "logs 的行数必须是整数: $LOGS_N"
+            tail -n "$LOGS_N" "$LOG" 2>/dev/null || info "暂无日志: $LOG"
         else
-            start_service || exit 1
+            info "跟踪日志 (Ctrl-C 退出; 完整日志: $LOG)"
+            tail -f "$LOG" 2>/dev/null || die "无法读取日志: $LOG"
         fi
-        open_browser
         ;;
+    open)    open_browser ;;
+    check|checkdupes) run_check check ;;
+    compat|devrole)
+        shift
+        _js="$(find_compat_fix)" || { info "未找到 dsh-compat-fix.js"; exit 1; }
+        _node="$(command -v node 2>/dev/null || true)"
+        [ -n "$_node" ] || die "运行 dsh-compat-fix.js 需要 node"
+        exec "$_node" "$_js" "$@" ;;
+    help)    usage ;;
+    version) printf '%s v%s\n' "$PROG" "$VERSION" ;;
     *)
-        echo "未知参数: $cmd (可用: start / stop / restart / status / logs / open / help)"
+        warn "未知命令: $CMD (可用: start / stop / restart / status / logs / open / check / help)"
         exit 1
         ;;
 esac
