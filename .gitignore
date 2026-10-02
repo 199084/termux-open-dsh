@@ -1,3 +1,6 @@
 # log / pid 状态文件不入库
 *.log
 *.pid
+# 本地备份与草稿文件
+.backup/
+*.new
