@@ -3,12 +3,13 @@
 #
 # 定位: Termux(手机) / Linux / macOS 本地使用, 零依赖。
 # 特性: --expose-internals、按端口精确的健康检查、可靠的 PID 记录、
-#       干净停止(超时升级 SIGKILL)、浏览器唤起、重复插件 id 自动修复。
+#       干净停止(超时升级 SIGKILL)、浏览器唤起、重复插件 id 自动修复、
+#       OpenCode 免费模型插件 (opencode2dsh) 自动确保与更新。
 # License: MIT — 非官方工具, 与 DeepSeek 官方无关。
 set -u
 set -f
 
-VERSION="2.0.0"
+VERSION="2.1.0"
 PROG="deepseek-harness"
 
 # ---- 配置(均可用环境变量覆盖) ----
@@ -16,17 +17,20 @@ HOST="${DSH_LAUNCHER_HOST:-127.0.0.1}"
 PORT="${DSH_LAUNCHER_PORT:-3080}"
 LOG="${DSH_WEB_LOG:-$HOME/.dsh/web.log}"
 PIDFILE="${DSH_PIDFILE:-$HOME/.dsh/web.pid}"
-WAIT_MAX="${DSH_WAIT_MAX:-60}"
+WAIT_MAX="${DSH_WAIT_MAX:-120}"
 POLL="${DSH_POLL:-0.1}"
 STOP_WAIT="${DSH_STOP_WAIT:-10}"
 CLI="${DSH_CLI:-}"
 CHECK_JS="${DSH_CHECK:-}"
 PROFILE_DIR="${DSH_PROFILE_DIR:-$HOME/.dsh/profiles/web}"
+PROFILE_NAME="${DSH_PROFILE_NAME:-$(basename "$PROFILE_DIR")}"
 TRUSTED="${DSH_LAUNCHER_TRUSTED_HOSTS:-}"
 LAUNCHER_DIR="${DSH_LAUNCHER_DIR:-}"
 COMPFILE="${DSH_COMPAT_FIX:-}"
 RESOLVED_CLI=""
-PROXY="${DSH_LAUNCHER_PROXY-zenproxy}"
+PROXY="${DSH_LAUNCHER_PROXY-}"
+OC2D="${DSH_LAUNCHER_OPENCODE2DSH:-1}"
+OC2D_PKG="${DSH_LAUNCHER_OPENCODE2DSH_PKG:-@opencode2dsh/dsh-plugin}"
 
 # 日志可能含带 token 的访问地址, 一律私有
 umask 077
@@ -233,6 +237,75 @@ run_compat_fix() {
     "$_node" "$_js" || warn "dsh-compat-fix 执行失败, 继续启动"
 }
 
+# ---- opencode2dsh: OpenCode Zen 免费模型原生插件 (GitHub: FishBottle7/opencode2dsh) ----
+# 上游风控策略更新频繁 (UA/session gate 等), 插件靠发版跟进; 建议定期
+# "$PROG opencode update" 更新到 npm 最新版。
+oc2d_installed() {
+    [ -f "$PROFILE_DIR/package.json" ] || return 1
+    grep -qF "\"$OC2D_PKG\"" "$PROFILE_DIR/package.json" 2>/dev/null
+}
+
+oc2d_version() {
+    _p="$PROFILE_DIR/node_modules/$OC2D_PKG/package.json"
+    [ -f "$_p" ] || return 1
+    _node="$(command -v node 2>/dev/null || true)"
+    [ -n "$_node" ] || return 1
+    "$_node" -e 'try{process.stdout.write(require(process.argv[1]).version||"")}catch(e){}' "$_p" 2>/dev/null
+}
+
+# $1 = install | update
+oc2d_run() {
+    case "$1" in
+        update) set -- "$OC2D_PKG@latest" ;;
+        *)      set -- "$OC2D_PKG" ;;
+    esac
+    _dsh="${RESOLVED_CLI:-}"
+    [ -n "$_dsh" ] || _dsh="$(find_dsh 2>/dev/null || true)"
+    [ -n "$_dsh" ] || return 1
+    "$_dsh" plugin --profile "$PROFILE_NAME" add "$1"
+}
+
+# 启动前: profile 已存在且插件缺失时自动安装 (不管已装版本, 更新请用 opencode update)
+ensure_opencode2dsh() {
+    [ "$OC2D" = "1" ] || return 0
+    [ -f "$PROFILE_DIR/package.json" ] || return 0
+    oc2d_installed && return 0
+    info "未安装 opencode2dsh 免费模型插件, 正在安装: $OC2D_PKG"
+    if oc2d_run install >/dev/null 2>&1; then
+        info "opencode2dsh 插件已安装 (模型选择器里的 opencode2dsh 分组)"
+    else
+        warn "opencode2dsh 插件安装失败, 继续启动; 可稍后用 '$PROG opencode install' 重试查看原因"
+    fi
+}
+
+run_opencode2dsh() {
+    _act="${1:-status}"
+    case "$_act" in
+        status|"")
+            if [ ! -f "$PROFILE_DIR/package.json" ]; then
+                info "未找到 profile: $PROFILE_DIR"; return 1
+            fi
+            if oc2d_installed; then
+                _v="$(oc2d_version || true)"
+                info "已安装: $OC2D_PKG${_v:+ v$_v} (profile: $PROFILE_NAME)"
+            else
+                info "未安装: $OC2D_PKG (运行 '$PROG opencode install' 安装)"; return 1
+            fi
+            ;;
+        install|update)
+            _dsh="$(find_dsh)" || die "未找到 dsh CLI; 请安装 @deepseek-ai/dsh 或用 DSH_CLI 指定"
+            RESOLVED_CLI="$_dsh"
+            [ -f "$PROFILE_DIR/package.json" ] || info "profile 不存在, 将由 dsh 初始化: $PROFILE_DIR"
+            info "$([ "$_act" = "update" ] && printf '更新到 npm 最新版' || printf '安装'): $OC2D_PKG"
+            oc2d_run "$_act" || die "opencode2dsh 插件${_act}失败; 请检查上方 pnpm 输出"
+            _v="$(oc2d_version || true)"
+            info "完成: $OC2D_PKG${_v:+ v$_v}; 服务若在运行, 用 '$PROG restart' 使其生效"
+            ;;
+        *)
+            warn "未知参数: $_act (可用: status / install / update)"; return 1 ;;
+    esac
+}
+
 log_tail() {
     if [ -f "$LOG" ]; then
         printf '%s\n' "—— 日志尾部 ($LOG) ——"
@@ -310,6 +383,7 @@ start_service() {
 
     run_check fix
     run_compat_fix
+    ensure_opencode2dsh
 
     if [ -n "$PROXY" ] && command -v "$PROXY" >/dev/null 2>&1; then
         if ! "$PROXY" start 2>&1; then
@@ -328,7 +402,7 @@ start_service() {
     fi
 
     info "启动 DeepSeek Harness: $URL"
-    set -- web --host "$HOST" --port "$PORT" --no-open
+    set -- "$PROFILE_NAME" --host "$HOST" --port "$PORT" --no-open
     if [ -n "$TRUSTED" ]; then
         for _h in $(printf '%s' "$TRUSTED" | tr ',' ' '); do
             set -- "$@" --trusted-host "$_h"
@@ -444,23 +518,29 @@ $PROG v$VERSION — DeepSeek Harness (DSH) Web 一键启动器
   $PROG open         仅打开浏览器
   $PROG check        仅检查重复插件 id (--fix 才会修复)
   $PROG compat       修复 provider 角色兼容 (developer -> system, 幂等)
+  $PROG opencode     查看 opencode2dsh 免费模型插件状态
+  $PROG opencode install   安装 opencode2dsh 插件 (启动前也会自动确保)
+  $PROG opencode update    更新插件到 npm 最新版 (上游风控策略更新频繁, 建议定期更新)
   $PROG help         显示本帮助
 
 环境变量:
   DSH_LAUNCHER_HOST           监听地址 (默认 127.0.0.1; 不支持 0.0.0.0)
   DSH_LAUNCHER_PORT           端口     (默认 3080)
   DSH_LAUNCHER_TRUSTED_HOSTS  额外可信主机, 空格或逗号分隔
-  DSH_LAUNCHER_PROXY          启动前要拉起的代理命令 (默认 zenproxy; 置空禁用)
+  DSH_LAUNCHER_PROXY          启动前要拉起的代理命令 (默认不启用)
   DSH_WEB_LOG                 日志文件 (默认 ~/.dsh/web.log)
   DSH_PIDFILE                 进程文件 (默认 ~/.dsh/web.pid)
-  DSH_WAIT_MAX                就绪等待秒数 (默认 60)
+  DSH_WAIT_MAX                就绪等待秒数 (默认 120)
   DSH_POLL                    轮询间隔秒 (默认 0.1, 不支持小数则退化为 1)
   DSH_STOP_WAIT               优雅停止等待秒数 (默认 10)
   DSH_CLI                     dsh CLI 路径 (默认自动检测)
   DSH_CHECK                   重复 id 检查脚本路径 (默认自动检测)
   DSH_PROFILE_DIR             profile 目录 (默认 ~/.dsh/profiles/web)
+  DSH_PROFILE_NAME            web profile 名称 (默认取 DSH_PROFILE_DIR 的目录名)
   DSH_COMPAT_FIX              角色兼容补丁脚本 (默认自动检测 dsh-compat-fix.js)
   DSH_LAUNCHER_DIR            启动器脚本所在目录 (默认自动探测)
+  DSH_LAUNCHER_OPENCODE2DSH   启动前自动安装缺失的 opencode2dsh 插件 (默认 1, 0 禁用)
+  DSH_LAUNCHER_OPENCODE2DSH_PKG  插件包名 (默认 @opencode2dsh/dsh-plugin)
 EOF
 }
 
@@ -508,6 +588,7 @@ case "$CMD" in
         ;;
     open)    open_browser ;;
     check|checkdupes) run_check check ;;
+    opencode|oc2d) run_opencode2dsh "${LOGS_N:-status}" ;;
     compat|devrole)
         shift
         _js="$(find_compat_fix)" || { info "未找到 dsh-compat-fix.js"; exit 1; }
@@ -517,7 +598,7 @@ case "$CMD" in
     help)    usage ;;
     version) printf '%s v%s\n' "$PROG" "$VERSION" ;;
     *)
-        warn "未知命令: $CMD (可用: start / stop / restart / status / logs / open / check / help)"
+        warn "未知命令: $CMD (可用: start / stop / restart / status / logs / open / check / opencode / help)"
         exit 1
         ;;
 esac
