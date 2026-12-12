@@ -1,0 +1,52 @@
+{
+  "environment": {
+    "date": "2026-12-12",
+    "platform": "ARM64 Linux / Android proot (musl)",
+    "node": "24.18.1",
+    "dsh": "0.2.2-rc.3"
+  },
+  "definition": "launcher invocation to official app-ready URL line and HTTP readiness; isolated home, official base+web bundles, no user plugins or MCP",
+  "compile_cache": false,
+  "runs": [
+    {
+      "version": "v2",
+      "run": 1,
+      "seconds": 57.421,
+      "cli_seconds": 56.708,
+      "exit": 0,
+      "app_ready": true,
+      "cache_files_after_stop": 0,
+      "cache_bytes_after_stop": 0
+    },
+    {
+      "version": "v3",
+      "run": 1,
+      "seconds": 69.736,
+      "cli_seconds": 69.726,
+      "exit": 0,
+      "app_ready": true,
+      "cache_files_after_stop": 0,
+      "cache_bytes_after_stop": 0
+    },
+    {
+      "version": "v2",
+      "run": 2,
+      "seconds": 58.791,
+      "cli_seconds": 58.516,
+      "exit": 0,
+      "app_ready": true,
+      "cache_files_after_stop": 0,
+      "cache_bytes_after_stop": 0
+    },
+    {
+      "version": "v3",
+      "run": 2,
+      "seconds": 51.693,
+      "cli_seconds": 51.692,
+      "exit": 0,
+      "app_ready": true,
+      "cache_files_after_stop": 0,
+      "cache_bytes_after_stop": 0
+    }
+  ]
+}

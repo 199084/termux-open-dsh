@@ -44,6 +44,7 @@ const readText = (file) => {
 };
 
 // 行级扫描: 收集 insert 块内缩进更深的 "- id: X" 条目。
+// 只处理顶层 insert 的直接子项；嵌套 config.plugins 使用独立 id 作用域。
 // insert 块外的 "- id: X" 是配置覆盖, 不参与重复判定。
 // 返回 [{ id, line, insertLine }], 均为 0 基行号。
 function readInsertEntries(text) {
@@ -51,20 +52,27 @@ function readInsertEntries(text) {
   const lines = text.split('\n');
   let insertIndent = -1;
   let insertLine = -1;
+  let entryIndent = -1;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].replace(/\r$/, '');
     const t = line.trim();
     if (t === '' || t.startsWith('#')) continue;
 
     const ins = line.match(/^( *)(?:-\s*)?insert:\s*$/);
-    if (ins) {
+    if (ins && ins[1].length === 0) {
       insertIndent = ins[1].length;
       insertLine = i;
+      entryIndent = -1;
       continue;
     }
     if (insertIndent >= 0 && indentOf(line) > insertIndent) {
       const m = line.match(/^( *)- id:\s*(\S+)\s*$/);
-      if (m) { entries.push({ id: m[2], line: i, insertLine }); continue; }
+      if (m) {
+        if (entryIndent < 0) entryIndent = m[1].length;
+        // Nested config.plugins and group rows have their own ID scopes.
+        if (m[1].length === entryIndent) entries.push({ id: m[2], line: i, insertLine });
+        continue;
+      }
     }
     if (indentOf(line) <= insertIndent) { insertIndent = -1; insertLine = -1; }
   }
@@ -142,20 +150,16 @@ function bundleDir(pkg, name) {
   return packageDir(name);
 }
 
-function bundlePatchFile(pkg, name) {
+function bundlePatchFiles(pkg, name) {
   const dir = bundleDir(pkg, name);
   const bpText = readText(path.join(dir, 'package.json'));
   if (bpText === null) return null;
   let bp;
   try { bp = JSON.parse(bpText); } catch { return null; }
   const rel = (bp.dsh && bp.dsh.bundle && bp.dsh.bundle.patch) || './cordis.patch.yml';
-  // dsh-web-app 等 bundle 的 patch 是文件列表(基础层 + 若干 preset 层), 取最后一个。
-  if (Array.isArray(rel)) {
-    const last = rel[rel.length - 1];
-    return path.join(dir, typeof last === 'string' ? last : './cordis.patch.yml');
-  }
-  if (typeof rel !== 'string') return path.join(dir, './cordis.patch.yml');
-  return path.join(dir, rel);
+  // Every declared patch layer is applied, in order.
+  const layers = Array.isArray(rel) ? rel : [rel];
+  return layers.filter(value => typeof value === 'string').map(value => path.join(dir, value));
 }
 
 function pruneBackups() {
@@ -183,19 +187,21 @@ const bundleOwner = new Map();
 const bundleDup = new Set();
 
 for (const b of bundles) {
-  const file = bundlePatchFile(pkg, b);
-  if (file === null) { warn('跳过无法解析的 bundle: ' + b); continue; }
-  const text = readText(file);
-  if (text === null) continue;
+  const files = bundlePatchFiles(pkg, b);
+  if (files === null) { warn('跳过无法解析的 bundle: ' + b); continue; }
   const localSeen = new Set();
-  for (const entry of readInsertEntries(text)) {
-    if (localSeen.has(entry.id)) bundleDup.add(entry.id + ' (' + b + ' 内部重复)');
-    localSeen.add(entry.id);
-    const owner = bundleOwner.get(entry.id);
-    if (owner !== undefined && owner !== b) {
-      bundleDup.add(entry.id + ' (' + owner + ' 与 ' + b + ' 冲突)');
-    } else if (owner === undefined) {
-      bundleOwner.set(entry.id, b);
+  for (const file of files) {
+    const text = readText(file);
+    if (text === null) continue;
+    for (const entry of readInsertEntries(text)) {
+      if (localSeen.has(entry.id)) bundleDup.add(entry.id + ' (' + b + ' 内部重复)');
+      localSeen.add(entry.id);
+      const owner = bundleOwner.get(entry.id);
+      if (owner !== undefined && owner !== b) {
+        bundleDup.add(entry.id + ' (' + owner + ' 与 ' + b + ' 冲突)');
+      } else if (owner === undefined) {
+        bundleOwner.set(entry.id, b);
+      }
     }
   }
 }

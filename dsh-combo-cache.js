@@ -47,6 +47,14 @@ if (!file) { console.error('未找到 dsh-client-modules/lib/index.js'); process
 const bak = file + '.bak-combocache';
 const src = fs.readFileSync(file, 'utf8');
 
+// DSH 0.2.2 introduced lazy bodies and a different buildCombo contract.
+// Never wrap that implementation with the old eager-buffer cache.
+if (!process.argv.includes('--revert') && /function buildCombo\(records, sourceMapOf, revision\)/.test(src)) {
+  console.error('当前 DSH 已使用按需生成的客户端资源；旧 combo 缓存补丁不兼容，未修改文件。');
+  process.exit(2);
+}
+
+
 if (process.argv.indexOf('--revert') >= 0) {
   if (!fs.existsSync(bak)) { console.error('没有备份: ' + bak); process.exit(1); }
   fs.copyFileSync(bak, file);

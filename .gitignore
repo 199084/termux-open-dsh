@@ -4,3 +4,6 @@
 # 本地备份与草稿文件
 .backup/
 *.new
+
+__pycache__/
+*.pyc
