@@ -20,7 +20,7 @@ sh install.sh
 
 默认更新 PATH 中已有的 `deepseek-harness`；否则安装到 Termux 的 `$PREFIX/bin`，其他环境安装到 `~/.local/bin`。可以用 `sh install.sh /目标/bin` 指定目录。
 
-安装时同时复制辅助脚本，并让 `dshweb` 指向 `deepseek-harness`，避免两个命令运行不同版本。覆盖前的文件保存在目标目录的 `.dsh-launcher-backup/`。直接运行仓库中的 `./deepseek-harness` 也可以。
+安装时同时复制辅助脚本，并让 `dshweb` 指向 `deepseek-harness`，避免两个命令运行不同版本。覆盖前的文件保存在目标目录的 `.dsh-launcher-backup/`。也可以用 `node ./deepseek-harness` 直接运行仓库中的版本。
 
 ## 启动更简单
 
